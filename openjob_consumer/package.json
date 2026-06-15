@@ -1,0 +1,15 @@
+{
+  "name": "openjob-consumer",
+  "version": "1.0.0",
+  "description": "Standalone RabbitMQ worker for OpenJob email notifications",
+  "main": "src/consumer.js",
+  "scripts": {
+    "start": "node src/consumer.js"
+  },
+  "dependencies": {
+    "amqplib": "^0.10.4",
+    "dotenv": "^16.4.5",
+    "nodemailer": "^6.9.13",
+    "pg": "^8.11.5"
+  }
+}

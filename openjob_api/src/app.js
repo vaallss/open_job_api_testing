@@ -3,6 +3,8 @@ require('dotenv').config();
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { nanoid } = require('nanoid');
+const fs = require('fs');
+const path = require('path');
 const pool = require('./db/pool');
 const auth = require('./middleware/auth');
 const validate = require('./middleware/validate');
@@ -12,6 +14,10 @@ const schemas = require('./validators/schemas');
 const ClientError = require('./exceptions/ClientError');
 const NotFoundError = require('./exceptions/NotFoundError');
 const TokenManager = require('./utils/token');
+
+// Cache & Queue utilities
+const cache = require('./utils/cache');
+const producer = require('./utils/producer');
 
 const app = express();
 
@@ -33,6 +39,15 @@ const rowOr404 = (result, message) => {
   return result.rows[0];
 };
 
+const mapCompany = (row) => ({
+  id: row.id,
+  name: row.name,
+  description: row.description,
+  website: row.website,
+  location: row.location,
+  created_at: row.created_at
+});
+
 const mapJob = (row) => ({
   id: row.id,
   title: row.title,
@@ -45,10 +60,10 @@ const mapJob = (row) => ({
   salary_max: row.salary_max,
   is_open: row.is_open,
   created_at: row.created_at,
-  updated_at: row.updated_at,
   company_name: row.company_name,
   category_name: row.category_name
 });
+
 
 const jobSelect = `
   SELECT jobs.*, companies.name AS company_name, categories.name AS category_name
@@ -60,7 +75,7 @@ const jobSelect = `
 app.get('/', (req, res) => {
   res.json({
     status: 'success',
-    message: 'OpenJob RESTful API V1'
+    message: 'OpenJob RESTful API V2'
   });
 });
 
@@ -82,15 +97,40 @@ app.post('/users', validate(schemas.user), asyncHandler(async (req, res) => {
 }));
 
 app.get('/users/:id', asyncHandler(async (req, res) => {
+  const cacheKey = `user:${req.params.id}`;
+  const cached = await cache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Data-Source', 'cache');
+    return res.json({ status: 'success', data: cached });
+  }
+
   const result = await pool.query(
     'SELECT id, name, email, created_at AS "createdAt", updated_at AS "updatedAt" FROM users WHERE id = $1',
     [req.params.id]
   );
 
+  const user = rowOr404(result, 'User tidak ditemukan');
+  await cache.set(cacheKey, user, 3600);
+  res.setHeader('X-Data-Source', 'database');
+
   res.json({
     status: 'success',
-    data: rowOr404(result, 'User tidak ditemukan')
+    data: user
   });
+}));
+
+// Added user update endpoint for cache invalidation compliance
+app.put('/users/:id', auth, validate(schemas.user), asyncHandler(async (req, res) => {
+  const { name, email, password } = req.body;
+  const hashedPassword = await bcrypt.hash(password, 10);
+  const result = await pool.query(
+    'UPDATE users SET name = $1, email = $2, password = $3, updated_at = current_timestamp WHERE id = $4 RETURNING id',
+    [name, email, hashedPassword, req.params.id]
+  );
+  rowOr404(result, 'User tidak ditemukan');
+  await cache.del(`user:${req.params.id}`);
+
+  res.json({ status: 'success', message: 'User berhasil diperbarui' });
 }));
 
 app.post('/authentications', validate(schemas.login), asyncHandler(async (req, res) => {
@@ -149,13 +189,35 @@ app.delete('/authentications', auth, validate(schemas.refresh), asyncHandler(asy
 }));
 
 app.get('/companies', asyncHandler(async (req, res) => {
+  const cacheKey = 'company:list';
+  const cached = await cache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Data-Source', 'cache');
+    return res.json({ status: 'success', data: { companies: cached } });
+  }
+
   const result = await pool.query('SELECT * FROM companies ORDER BY created_at DESC');
-  res.json({ status: 'success', data: { companies: result.rows } });
+  const mappedCompanies = result.rows.map(mapCompany);
+  await cache.set(cacheKey, mappedCompanies, 3600);
+  res.setHeader('X-Data-Source', 'database');
+
+  res.json({ status: 'success', data: { companies: mappedCompanies } });
 }));
 
 app.get('/companies/:id', asyncHandler(async (req, res) => {
+  const cacheKey = `company:${req.params.id}`;
+  const cached = await cache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Data-Source', 'cache');
+    return res.json({ status: 'success', data: cached });
+  }
+
   const result = await pool.query('SELECT * FROM companies WHERE id = $1', [req.params.id]);
-  res.json({ status: 'success', data: rowOr404(result, 'Company tidak ditemukan') });
+  const company = rowOr404(result, 'Company tidak ditemukan');
+  await cache.set(cacheKey, company, 3600);
+  res.setHeader('X-Data-Source', 'database');
+
+  res.json({ status: 'success', data: company });
 }));
 
 app.post('/companies', auth, validate(schemas.company), asyncHandler(async (req, res) => {
@@ -165,6 +227,10 @@ app.post('/companies', auth, validate(schemas.company), asyncHandler(async (req,
     'INSERT INTO companies (id, name, description, website, location) VALUES ($1, $2, $3, $4, $5)',
     [id, name, description, website, location]
   );
+
+  // Invalidate company list and any individual company caches
+  await cache.delPattern('company:*');
+
   res.status(201).json({ status: 'success', message: 'Company berhasil ditambahkan', data: { companyId: id, id } });
 }));
 
@@ -175,12 +241,22 @@ app.put('/companies/:id', auth, validate(schemas.company), asyncHandler(async (r
     [name, description, website, location, req.params.id]
   );
   rowOr404(result, 'Company tidak ditemukan');
+
+  // Invalidate individual company cache and list cache
+  await cache.del(`company:${req.params.id}`);
+  await cache.del('company:list');
+
   res.json({ status: 'success', message: 'Company berhasil diperbarui' });
 }));
 
 app.delete('/companies/:id', auth, asyncHandler(async (req, res) => {
   const result = await pool.query('DELETE FROM companies WHERE id = $1', [req.params.id]);
   rowOr404(result, 'Company tidak ditemukan');
+
+  // Invalidate individual company cache and list cache
+  await cache.del(`company:${req.params.id}`);
+  await cache.del('company:list');
+
   res.json({ status: 'success', message: 'Company berhasil dihapus' });
 }));
 
@@ -267,11 +343,12 @@ app.post('/jobs', auth, validate(schemas.createJob), asyncHandler(async (req, re
   const type = job_type || 'full-time';
   const location = location_city || null;
 
+  // Added created_by column to insertion to track job creator
   await pool.query(
     `INSERT INTO jobs
-     (id, title, company_id, category_id, description, location, type, salary_min, salary_max, is_open)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-    [id, title, company_id, category_id, description, location, type, salary_min || null, salary_max || null, is_open]
+     (id, title, company_id, category_id, description, location, type, salary_min, salary_max, is_open, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [id, title, company_id, category_id, description, location, type, salary_min || null, salary_max || null, is_open, req.auth.id]
   );
 
   res.status(201).json({ status: 'success', message: 'Job berhasil ditambahkan', data: { jobId: id, id } });
@@ -321,7 +398,31 @@ app.get('/profile', auth, asyncHandler(async (req, res) => {
 }));
 
 app.get('/profile/applications', auth, asyncHandler(async (req, res) => {
-  const result = await pool.query('SELECT * FROM applications WHERE user_id = $1 ORDER BY created_at DESC', [req.auth.id]);
+  const result = await pool.query(
+    `SELECT
+      applications.id AS id,
+      applications.user_id AS user_id,
+      applications.job_id AS job_id,
+      applications.status AS status,
+      applications.cover_letter AS cover_letter,
+      applications.created_at AS created_at,
+      applications.updated_at AS updated_at,
+      jobs.title AS title,
+      jobs.description AS description,
+      jobs.location AS location,
+      jobs.type AS type,
+      jobs.salary_min AS salary_min,
+      jobs.salary_max AS salary_max,
+      companies.name AS company_name,
+      categories.name AS category_name
+     FROM applications
+     LEFT JOIN jobs ON applications.job_id = jobs.id
+     LEFT JOIN companies ON jobs.company_id = companies.id
+     LEFT JOIN categories ON jobs.category_id = categories.id
+     WHERE applications.user_id = $1
+     ORDER BY applications.created_at DESC`,
+    [req.auth.id]
+  );
   res.json({ status: 'success', data: { applications: result.rows } });
 }));
 
@@ -344,41 +445,176 @@ app.post('/applications', auth, validate(schemas.application), asyncHandler(asyn
     'INSERT INTO applications (id, user_id, job_id, status, cover_letter) VALUES ($1, $2, $3, $4, $5)',
     [id, req.auth.id, job_id, applicationStatus, cover_letter || null]
   );
-  res.status(201).json({ status: 'success', message: 'Application berhasil ditambahkan', data: { applicationId: id, id } });
+
+  // Invalidate applications list cache for the user and for the job
+  await cache.del(`user-applications:${req.auth.id}`);
+  await cache.del(`job-applications:${job_id}`);
+
+  // Publish background event to RabbitMQ
+  producer.publishMessage({ application_id: id }).catch(err => console.error('RabbitMQ Publish Error:', err));
+
+  res.status(201).json({
+    status: 'success',
+    message: 'Application berhasil ditambahkan',
+    data: {
+      id,
+      applicationId: id,
+      user_id: req.auth.id,
+      job_id,
+      status: applicationStatus
+    }
+  });
 }));
 
 app.get('/applications', auth, asyncHandler(async (req, res) => {
-  const result = await pool.query('SELECT * FROM applications ORDER BY created_at DESC');
+  const result = await pool.query(
+    `SELECT
+      applications.id AS id,
+      applications.user_id AS user_id,
+      applications.job_id AS job_id,
+      applications.status AS status,
+      applications.cover_letter AS cover_letter,
+      applications.created_at AS created_at,
+      applications.updated_at AS updated_at,
+      jobs.title AS job_title,
+      jobs.description AS job_description,
+      companies.name AS company_name,
+      categories.name AS category_name,
+      users.name AS user_name,
+      users.email AS user_email
+     FROM applications
+     LEFT JOIN jobs ON applications.job_id = jobs.id
+     LEFT JOIN users ON applications.user_id = users.id
+     LEFT JOIN companies ON jobs.company_id = companies.id
+     LEFT JOIN categories ON jobs.category_id = categories.id
+     ORDER BY applications.created_at DESC`
+  );
   res.json({ status: 'success', data: { applications: result.rows } });
 }));
 
 app.get('/applications/user/:userId', auth, asyncHandler(async (req, res) => {
-  const result = await pool.query('SELECT * FROM applications WHERE user_id = $1 ORDER BY created_at DESC', [req.params.userId]);
+  const cacheKey = `user-applications:${req.params.userId}`;
+  const cached = await cache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Data-Source', 'cache');
+    return res.json({ status: 'success', data: { applications: cached } });
+  }
+
+  const result = await pool.query(
+    `SELECT
+      applications.id AS id,
+      applications.user_id AS user_id,
+      applications.job_id AS job_id,
+      applications.status AS status,
+      applications.cover_letter AS cover_letter,
+      applications.created_at AS created_at,
+      applications.updated_at AS updated_at,
+      jobs.title AS job_title,
+      jobs.description AS job_description,
+      companies.name AS company_name,
+      categories.name AS category_name,
+      users.name AS user_name,
+      users.email AS user_email
+     FROM applications
+     LEFT JOIN jobs ON applications.job_id = jobs.id
+     LEFT JOIN users ON applications.user_id = users.id
+     LEFT JOIN companies ON jobs.company_id = companies.id
+     LEFT JOIN categories ON jobs.category_id = categories.id
+     WHERE applications.user_id = $1
+     ORDER BY applications.created_at DESC`,
+    [req.params.userId]
+  );
+  await cache.set(cacheKey, result.rows, 3600);
+  res.setHeader('X-Data-Source', 'database');
+
   res.json({ status: 'success', data: { applications: result.rows } });
 }));
 
 app.get('/applications/job/:jobId', auth, asyncHandler(async (req, res) => {
-  const result = await pool.query('SELECT * FROM applications WHERE job_id = $1 ORDER BY created_at DESC', [req.params.jobId]);
+  const cacheKey = `job-applications:${req.params.jobId}`;
+  const cached = await cache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Data-Source', 'cache');
+    return res.json({ status: 'success', data: { applications: cached } });
+  }
+
+  const result = await pool.query(
+    `SELECT
+      applications.id AS id,
+      applications.user_id AS user_id,
+      applications.job_id AS job_id,
+      applications.status AS status,
+      applications.cover_letter AS cover_letter,
+      applications.created_at AS created_at,
+      applications.updated_at AS updated_at,
+      jobs.title AS job_title,
+      jobs.description AS job_description,
+      companies.name AS company_name,
+      categories.name AS category_name,
+      users.name AS user_name,
+      users.email AS user_email
+     FROM applications
+     LEFT JOIN jobs ON applications.job_id = jobs.id
+     LEFT JOIN users ON applications.user_id = users.id
+     LEFT JOIN companies ON jobs.company_id = companies.id
+     LEFT JOIN categories ON jobs.category_id = categories.id
+     WHERE applications.job_id = $1
+     ORDER BY applications.created_at DESC`,
+    [req.params.jobId]
+  );
+  await cache.set(cacheKey, result.rows, 3600);
+  res.setHeader('X-Data-Source', 'database');
+
   res.json({ status: 'success', data: { applications: result.rows } });
 }));
 
 app.get('/applications/:id', auth, asyncHandler(async (req, res) => {
+  const cacheKey = `application:${req.params.id}`;
+  const cached = await cache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Data-Source', 'cache');
+    return res.json({ status: 'success', data: cached });
+  }
+
   const result = await pool.query('SELECT * FROM applications WHERE id = $1', [req.params.id]);
-  res.json({ status: 'success', data: rowOr404(result, 'Application tidak ditemukan') });
+  const application = rowOr404(result, 'Application tidak ditemukan');
+  await cache.set(cacheKey, application, 3600);
+  res.setHeader('X-Data-Source', 'database');
+
+  res.json({ status: 'success', data: application });
 }));
 
 app.put('/applications/:id', auth, validate(schemas.applicationStatus), asyncHandler(async (req, res) => {
+  const existing = await pool.query('SELECT user_id, job_id FROM applications WHERE id = $1', [req.params.id]);
+  rowOr404(existing, 'Application tidak ditemukan');
+  const { user_id, job_id } = existing.rows[0];
+
   const result = await pool.query(
     'UPDATE applications SET status = $1, updated_at = current_timestamp WHERE id = $2 RETURNING id',
     [req.body.status, req.params.id]
   );
   rowOr404(result, 'Application tidak ditemukan');
+
+  // Invalidate caches
+  await cache.del(`application:${req.params.id}`);
+  await cache.del(`user-applications:${user_id}`);
+  await cache.del(`job-applications:${job_id}`);
+
   res.json({ status: 'success', message: 'Application berhasil diperbarui' });
 }));
 
 app.delete('/applications/:id', auth, asyncHandler(async (req, res) => {
-  const result = await pool.query('DELETE FROM applications WHERE id = $1', [req.params.id]);
-  rowOr404(result, 'Application tidak ditemukan');
+  const existing = await pool.query('SELECT user_id, job_id FROM applications WHERE id = $1', [req.params.id]);
+  rowOr404(existing, 'Application tidak ditemukan');
+  const { user_id, job_id } = existing.rows[0];
+
+  await pool.query('DELETE FROM applications WHERE id = $1', [req.params.id]);
+
+  // Invalidate caches
+  await cache.del(`application:${req.params.id}`);
+  await cache.del(`user-applications:${user_id}`);
+  await cache.del(`job-applications:${job_id}`);
+
   res.json({ status: 'success', message: 'Application berhasil dihapus' });
 }));
 
@@ -388,6 +624,10 @@ app.post('/jobs/:jobId/bookmark', auth, asyncHandler(async (req, res) => {
     'INSERT INTO bookmarks (id, user_id, job_id) VALUES ($1, $2, $3)',
     [id, req.auth.id, req.params.jobId]
   );
+
+  // Invalidate bookmarks cache
+  await cache.del(`bookmark:${req.auth.id}`);
+
   res.status(201).json({ status: 'success', message: 'Bookmark berhasil ditambahkan', data: { bookmarkId: id, id } });
 }));
 
@@ -401,15 +641,56 @@ app.get('/jobs/:jobId/bookmark/:id', auth, asyncHandler(async (req, res) => {
 
 app.delete('/jobs/:jobId/bookmark', auth, asyncHandler(async (req, res) => {
   const result = await pool.query(
-    'DELETE FROM bookmarks WHERE user_id = $1 AND job_id = $2',
+    'DELETE FROM bookmarks WHERE user_id = $1 AND job_id = $2 RETURNING id',
     [req.auth.id, req.params.jobId]
   );
   rowOr404(result, 'Bookmark tidak ditemukan');
+
+  // Invalidate bookmarks cache
+  await cache.del(`bookmark:${req.auth.id}`);
+
   res.json({ status: 'success', message: 'Bookmark berhasil dihapus' });
 }));
 
 app.get('/bookmarks', auth, asyncHandler(async (req, res) => {
-  const result = await pool.query('SELECT * FROM bookmarks WHERE user_id = $1 ORDER BY created_at DESC', [req.auth.id]);
+  const cacheKey = `bookmark:${req.auth.id}`;
+  const cached = await cache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Data-Source', 'cache');
+    return res.json({ status: 'success', data: { bookmarks: cached } });
+  }
+
+  const result = await pool.query(
+    `SELECT
+      bookmarks.id AS id,
+      bookmarks.user_id AS user_id,
+      bookmarks.job_id AS job_id,
+      bookmarks.created_at AS created_at,
+      jobs.title AS title,
+      jobs.company_id AS company_id,
+      jobs.category_id AS category_id,
+      jobs.description AS description,
+      jobs.location AS location,
+      jobs.type AS type,
+      jobs.salary_min AS salary_min,
+      jobs.salary_max AS salary_max,
+      jobs.is_open AS is_open,
+      jobs.created_at AS job_created_at,
+      jobs.updated_at AS job_updated_at,
+      jobs.created_by AS created_by,
+      companies.name AS company_name,
+      categories.name AS category_name
+     FROM bookmarks
+     LEFT JOIN jobs ON bookmarks.job_id = jobs.id
+     LEFT JOIN companies ON jobs.company_id = companies.id
+     LEFT JOIN categories ON jobs.category_id = categories.id
+     WHERE bookmarks.user_id = $1
+     ORDER BY bookmarks.created_at DESC`,
+    [req.auth.id]
+  );
+  await cache.set(cacheKey, result.rows, 3600);
+  res.setHeader('X-Data-Source', 'database');
+
   res.json({ status: 'success', data: { bookmarks: result.rows } });
 }));
 
@@ -420,12 +701,22 @@ app.get('/documents', asyncHandler(async (req, res) => {
 
 app.get('/documents/:id', asyncHandler(async (req, res) => {
   const result = await pool.query('SELECT * FROM documents WHERE id = $1', [req.params.id]);
-  res.json({ status: 'success', data: rowOr404(result, 'Document tidak ditemukan') });
+  const document = rowOr404(result, 'Document tidak ditemukan');
+
+  const filePath = path.join(__dirname, '..', document.url);
+
+  if (!fs.existsSync(filePath)) {
+    throw new NotFoundError('File tidak ditemukan');
+  }
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${document.name}"`);
+  res.sendFile(filePath);
 }));
 
 app.post('/documents', auth, upload.single('document'), asyncHandler(async (req, res) => {
   if (!req.file) {
-    throw new ClientError('File document wajib diunggah');
+    throw new ClientError('File is required');
   }
 
   const id = `document-${nanoid(16)}`;
@@ -438,8 +729,13 @@ app.post('/documents', auth, upload.single('document'), asyncHandler(async (req,
 
   res.status(201).json({
     status: 'success',
-    message: 'Document berhasil ditambahkan',
-    data: { documentId: id, id, url }
+    message: 'Document uploaded successfully',
+    data: {
+      documentId: id,
+      filename: req.file.filename,
+      originalName: req.file.originalname,
+      size: req.file.size
+    }
   });
 }));
 

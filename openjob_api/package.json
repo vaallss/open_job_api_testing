@@ -11,6 +11,7 @@
     "migrate:down": "node-pg-migrate down"
   },
   "dependencies": {
+    "amqplib": "^2.0.1",
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
@@ -18,7 +19,9 @@
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.0.2",
     "nanoid": "^3.3.8",
-    "pg": "^8.13.1"
+    "nodemailer": "^8.0.10",
+    "pg": "^8.13.1",
+    "redis": "^6.0.0"
   },
   "devDependencies": {
     "node-pg-migrate": "^8.0.4",

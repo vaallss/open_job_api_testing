@@ -1,6 +1,6 @@
 exports.up = (pgm) => {
   pgm.createTable('authentications', {
-    token: { type: 'text', primaryKey: true }
+    token: { type: 'text', notNull: true }
   });
 };
 

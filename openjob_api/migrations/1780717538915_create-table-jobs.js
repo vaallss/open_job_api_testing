@@ -21,7 +21,8 @@ exports.up = (pgm) => {
     salary_max: { type: 'integer' },
     is_open: { type: 'boolean', notNull: true, default: true },
     created_at: { type: 'timestamptz', notNull: true, default: pgm.func('current_timestamp') },
-    updated_at: { type: 'timestamptz', notNull: true, default: pgm.func('current_timestamp') }
+    updated_at: { type: 'timestamptz', notNull: true, default: pgm.func('current_timestamp') },
+    created_by: { type: 'varchar(50)', references: '"users"', onDelete: 'set null' }
   });
   pgm.createIndex('jobs', 'title');
   pgm.createIndex('jobs', 'company_id');
